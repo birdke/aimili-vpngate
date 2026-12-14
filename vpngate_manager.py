@@ -1441,6 +1441,7 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
         "ip_type": "",
         "quality": "",
     }
+    vpn_utils.copy_ip_info(temp_node, node)
     if ok:
         vpn_utils.enrich_ip_info([temp_node])
 
@@ -1453,12 +1454,7 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
             node["probe_message"] = message
             node["probed_at"] = time.time()
             if ok:
-                node["owner"] = temp_node["owner"]
-                node["asn"] = temp_node["asn"]
-                node["as_name"] = temp_node["as_name"]
-                node["location"] = temp_node["location"]
-                node["ip_type"] = temp_node["ip_type"]
-                node["quality"] = temp_node["quality"]
+                vpn_utils.copy_ip_info(node, temp_node)
             
             sorted_nodes = sort_all_nodes(nodes)
             write_json(NODES_FILE, sorted_nodes)
@@ -1537,8 +1533,10 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
             "ip_type": "",
             "quality": "",
         }
+        vpn_utils.copy_ip_info(temp_node, n_info)
         return temp_node
 
+    vpn_utils.enrich_ip_info(to_test, cache_only=True)
     updated_nodes_map = {}
     max_workers = min(5, max(1, len(to_test)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -1547,7 +1545,10 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
             nid = futures[future]
             try:
                 res = future.result()
-                updated_nodes_map[nid] = res
+                updated_nodes_map[nid] = {
+                    key: value for key, value in res.items()
+                    if key not in vpn_utils.IP_INFO_FIELDS or value
+                }
             except Exception as e:
                 updated_nodes_map[nid] = {
                     "id": nid,
