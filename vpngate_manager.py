@@ -237,6 +237,67 @@ def generate_random_username() -> str:
             if has_lower and has_upper and has_digit:
                 return uname
 
+MAX_EXCLUDED_ISPS = 100
+MAX_EXCLUDED_ISP_LENGTH = 120
+
+def normalize_excluded_isps(raw: Any, strict: bool = False) -> list[str]:
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, str):
+        raw_items: list[Any] = re.split(r"[\r\n;；]+", raw)
+    elif isinstance(raw, (list, tuple)):
+        raw_items = []
+        for entry in raw:
+            if isinstance(entry, str):
+                raw_items.extend(re.split(r"[\r\n;；]+", entry))
+            elif strict:
+                raise ValueError("排除 ISP 列表项必须是文本")
+    else:
+        if strict:
+            raise ValueError("排除 ISP 列表格式无效")
+        return []
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if len(text) > MAX_EXCLUDED_ISP_LENGTH:
+            if strict:
+                raise ValueError(f"单条排除 ISP 关键词长度不能超过 {MAX_EXCLUDED_ISP_LENGTH} 个字符")
+            text = text[:MAX_EXCLUDED_ISP_LENGTH].strip()
+            if not text:
+                continue
+        key = text.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+        if len(result) > MAX_EXCLUDED_ISPS:
+            if strict:
+                raise ValueError(f"最多只能配置 {MAX_EXCLUDED_ISPS} 条排除 ISP 规则")
+            return result[:MAX_EXCLUDED_ISPS]
+    return result
+
+def matched_excluded_isp(node: dict[str, Any], excluded_isps: list[str]) -> str | None:
+    if not excluded_isps:
+        return None
+    fields = [
+        str(node.get(key) or "").strip().lower()
+        for key in ("owner", "as_name", "asn")
+    ]
+    fields = [value for value in fields if value]
+    if not fields:
+        return None
+    for pattern in excluded_isps:
+        needle = str(pattern or "").strip().lower()
+        if not needle:
+            continue
+        if any(needle in value for value in fields):
+            return str(pattern).strip()
+    return None
+
 def load_ui_config() -> dict[str, Any]:
     with lock:
         auth_file = DATA_DIR / "ui_auth.json"
@@ -250,6 +311,7 @@ def load_ui_config() -> dict[str, Any]:
             "routing_mode": "auto",
             "force_country": "",
             "routing_ip_type": "all",
+            "excluded_isps": [],
             "connection_enabled": True,
             "fixed_node_id": "",
             "favorite_node_ids": [],
@@ -262,7 +324,7 @@ def load_ui_config() -> dict[str, Any]:
                 data = json.loads(auth_file.read_text(encoding="utf-8"))
                 for key, val in data.items():
                     config[key] = val
-                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "tun_interface"]:
+                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "excluded_isps", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "tun_interface"]:
                     if key not in data:
                         updated = True
             except Exception:
@@ -300,6 +362,14 @@ def load_ui_config() -> dict[str, Any]:
             normalized_tun_interface = DEFAULT_TUN_INTERFACE
         if normalized_tun_interface != config.get("tun_interface"):
             config["tun_interface"] = normalized_tun_interface
+            updated = True
+
+        try:
+            normalized_excluded_isps = normalize_excluded_isps(config.get("excluded_isps"))
+        except ValueError:
+            normalized_excluded_isps = []
+        if normalized_excluded_isps != config.get("excluded_isps"):
+            config["excluded_isps"] = normalized_excluded_isps
             updated = True
             
         if not auth_file.exists() or updated:
@@ -431,6 +501,7 @@ def get_state() -> dict[str, Any]:
     state["routing_mode"] = ui_cfg.get("routing_mode", "auto")
     state["force_country"] = ui_cfg.get("force_country", "")
     state["routing_ip_type"] = ui_cfg.get("routing_ip_type", "all")
+    state["excluded_isps"] = normalize_excluded_isps(ui_cfg.get("excluded_isps"))
     state["connection_enabled"] = ui_cfg.get("connection_enabled", True)
     state["fixed_node_id"] = ui_cfg.get("fixed_node_id", "")
     state["favorite_node_ids"] = ui_cfg.get("favorite_node_ids", [])
@@ -1274,6 +1345,13 @@ def apply_routing_filters(
             or (include_unknown_ip_type and not n.get("ip_type"))
         ]
 
+    excluded_isps = normalize_excluded_isps(ui_cfg.get("excluded_isps"))
+    if excluded_isps:
+        candidates = [
+            n for n in candidates
+            if matched_excluded_isp(n, excluded_isps) is None
+        ]
+
     return candidates
 
 def normalized_country_name(country: Any) -> str:
@@ -1321,6 +1399,11 @@ def validate_node_allowed_by_routing(node: dict[str, Any], ui_cfg: dict[str, Any
     if routing_ip_type == "hosting" and node_ip_type != "hosting":
         raise RuntimeError("当前已锁定机房 IP 出站，不能连接非机房节点")
 
+    excluded_isps = normalize_excluded_isps(ui_cfg.get("excluded_isps"))
+    matched_isp = matched_excluded_isp(node, excluded_isps)
+    if matched_isp:
+        raise RuntimeError(f"当前已排除运营主体/ISP【{matched_isp}】，不能连接该节点")
+
 def enforce_active_node_allowed_by_routing(ui_cfg: dict[str, Any], reason: str = "路由规则已更新") -> str | None:
     active_id = active_openvpn_node_id
     if not active_id:
@@ -1331,6 +1414,9 @@ def enforce_active_node_allowed_by_routing(ui_cfg: dict[str, Any], reason: str =
     if not active_node:
         clear_active_connection_state(f"{reason}，当前活动节点已不在节点列表中，已断开连接")
         return "当前活动节点已不在节点列表中，已断开连接"
+
+    if not active_node.get("owner") and not active_node.get("as_name") and not active_node.get("asn"):
+        vpn_utils.enrich_ip_info([active_node], cache_only=True)
 
     try:
         validate_node_allowed_by_routing(active_node, ui_cfg)
@@ -1644,9 +1730,11 @@ def _auto_switch_node(attempt: int = 0) -> None:
             and n.get("id") != active_openvpn_node_id
             and n.get("id") not in blacklist
         ]
-        candidates = apply_routing_filters(candidates, ui_cfg)
-            
-        candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
+    missing_isp = [n for n in candidates if not n.get("owner") and not n.get("as_name") and not n.get("asn")]
+    if missing_isp:
+        vpn_utils.enrich_ip_info(missing_isp, cache_only=True)
+    candidates = apply_routing_filters(candidates, ui_cfg)
+    candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
         
     if candidates:
         next_node = candidates[0]
@@ -1722,6 +1810,8 @@ def _connect_node(node_id: str) -> str:
             raise ValueError(f"Node not found: {node_id}")
         
         ui_cfg = load_ui_config()
+        if not node.get("owner") and not node.get("as_name") and not node.get("asn"):
+            vpn_utils.enrich_ip_info([node], cache_only=True)
         validate_node_allowed_by_routing(node, ui_cfg)
         tun_interface = get_vpn_interface(ui_cfg)
         ui_cfg["connection_enabled"] = True
@@ -1936,6 +2026,9 @@ def maintain_valid_nodes(force: bool = False) -> str:
                     n for n in current_nodes
                     if not n.get("active") and n.get("probe_status") != "unavailable"
                 ]
+                missing_isp = [n for n in fast_candidates if not n.get("owner") and not n.get("as_name") and not n.get("asn")]
+                if missing_isp:
+                    vpn_utils.enrich_ip_info(missing_isp, cache_only=True)
                 fast_candidates = apply_routing_filters(fast_candidates, ui_cfg, include_unknown_ip_type=True)
                 fast_candidates.sort(key=probe_priority_key)
                 fast_test_ids = [
@@ -2859,6 +2952,163 @@ INDEX_HTML = r"""<!doctype html>
       background: rgba(15, 23, 42, 0.8);
     }
 
+    .toolbar-btn-active-danger {
+      border-color: rgba(244, 63, 94, 0.45) !important;
+      background: rgba(244, 63, 94, 0.12) !important;
+      color: #fda4af !important;
+    }
+
+    .isp-panel {
+      display: none;
+      background: rgba(22, 30, 49, 0.85);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid var(--border-color);
+      border-radius: 16px;
+      padding: 20px;
+      margin-bottom: 20px;
+      animation: modalFadeIn 0.25s ease-out;
+    }
+
+    .isp-input-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .isp-input-row input[type="text"] {
+      flex: 1;
+      min-width: 240px;
+      height: 38px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 0 12px;
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+
+    .isp-input-row input[type="text"]:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
+      background: rgba(15, 23, 42, 0.8);
+    }
+
+    .isp-chips-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .isp-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      line-height: 1.4;
+      border: 1px solid rgba(244, 63, 94, 0.35);
+      background: rgba(244, 63, 94, 0.14);
+      color: #fecdd3;
+      max-width: 100%;
+    }
+
+    .isp-chip-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 280px;
+    }
+
+    .isp-chip-remove {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      padding: 0;
+      border: none;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.12);
+      color: #ffe4e6;
+      font-size: 13px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .isp-chip-remove:hover {
+      background: rgba(244, 63, 94, 0.6);
+      color: #ffffff;
+    }
+
+    .isp-quick-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: auto;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border-color);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: all 0.2s ease;
+      max-width: 100%;
+    }
+
+    .isp-quick-chip:hover {
+      border-color: rgba(244, 63, 94, 0.45);
+      color: #fda4af;
+      background: rgba(244, 63, 94, 0.08);
+    }
+
+    .isp-quick-chip.excluded {
+      border-color: rgba(244, 63, 94, 0.5);
+      background: rgba(244, 63, 94, 0.16);
+      color: #fecdd3;
+    }
+
+    .isp-excluded-tag {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(244, 63, 94, 0.15);
+      color: #fb7185;
+      border: 1px solid rgba(244, 63, 94, 0.3);
+      vertical-align: middle;
+    }
+
+    .isp-textarea {
+      width: 100%;
+      min-height: 82px;
+      resize: vertical;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 10px 12px;
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.5;
+      outline: none;
+    }
+
+    .isp-textarea:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
+      background: rgba(15, 23, 42, 0.8);
+    }
+
     .table-wrapper {
       background: var(--bg-surface);
       backdrop-filter: blur(12px);
@@ -3339,6 +3589,12 @@ INDEX_HTML = r"""<!doctype html>
       <option value="residential">住宅IP</option>
       <option value="hosting">机房IP</option>
     </select>
+    <button id="btn_isp_exclude" class="toolbar-btn" type="button" onclick="toggleIspExcludePanel()" style="height: 42px; gap: 6px;">
+      <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636" />
+      </svg>
+      <span id="btn_isp_exclude_label">排除 ISP</span>
+    </button>
     <button id="btn_favorites" class="toolbar-btn" type="button" onclick="toggleFavoritesView()" style="margin-left: auto; height: 42px; gap: 6px;">
       <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.907c.961 0 1.371 1.24.588 1.81l-3.97 2.883a1 1 0 00-.364 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.971-2.883a1 1 0 00-1.175 0l-3.97 2.883c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.364-1.118l-3.97-2.883c-.783-.57-.372-1.81.588-1.81h4.906a1 1 0 00.951-.69l1.519-4.674z" />
@@ -3368,6 +3624,47 @@ INDEX_HTML = r"""<!doctype html>
         <div style="padding: 10px 14px; background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.25); border-radius: 8px; font-size: 12px; color: var(--warning); line-height: 1.5;">
           <strong>仅用收藏是强锁定模式。</strong>开启后只会连接收藏节点；如果收藏节点全部不可用，系统不会切换到非收藏节点。
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="isp_exclude_panel" class="isp-panel">
+    <div style="display: flex; flex-direction: column; gap: 14px;">
+      <div style="display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
+        <div style="display: flex; flex-direction: column; gap: 4px;">
+          <span style="font-size: 15px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
+            🚫 ISP / 运营主体排除筛选
+          </span>
+          <span style="font-size: 13px; color: var(--text-secondary);">
+            按关键词或 ASN（如 SoftEther、Softbank、AS36599）排除指定 ISP（不区分大小写，包含匹配）。规则会同时作用于节点列表筛选、自动切换与手动连接校验。
+          </span>
+        </div>
+        <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); cursor: pointer;">
+            <input type="checkbox" id="chk_show_excluded_isps" onchange="toggleShowExcludedIspNodes(this.checked)">
+            在列表中显示已排除节点
+          </label>
+          <button id="btn_clear_excluded_isps" type="button" class="toolbar-btn" style="display: none; height: 32px; padding: 0 12px; font-size: 12px; border-radius: 6px; color: #fda4af; border-color: rgba(244, 63, 94, 0.35);" onclick="clearAllExcludedIsps()">
+            清空全部
+          </button>
+        </div>
+      </div>
+
+      <div class="isp-input-row">
+        <input type="text" id="isp_exclude_input" placeholder="输入要排除的 ISP / 运营主体名称或 ASN（多条可用分号 ; 分隔，按回车添加）">
+        <button id="btn_add_excluded_isp" type="button" class="btn-primary" style="height: 38px; padding: 0 16px; font-size: 13px; border-radius: 8px;" onclick="addExcludedIspFromInput()">
+          添加排除
+        </button>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <div style="font-size: 12px; color: var(--text-secondary); font-weight: 600;">已生效排除规则</div>
+        <div id="isp_excluded_tags" class="isp-chips-wrap"></div>
+      </div>
+
+      <div style="border-top: 1px solid rgba(255,255,255,0.06); padding-top: 12px; display: flex; flex-direction: column; gap: 8px;">
+        <div style="font-size: 12px; color: var(--text-secondary); font-weight: 600;">当前列表常见 ISP（点击一键排除 / 取消排除）</div>
+        <div id="isp_quick_picks" class="isp-chips-wrap"></div>
       </div>
     </div>
   </div>
@@ -3582,6 +3879,14 @@ INDEX_HTML = r"""<!doctype html>
                 <div class="option-card-title">机房IP</div>
                 <div class="option-card-desc">普通机房</div>
               </div>
+            </div>
+          </div>
+
+          <div class="form-group" style="margin-bottom: 16px;">
+            <label class="form-label" for="net_excluded_isps">排除运营主体 / ISP（每行一条或用分号 ; 分隔）</label>
+            <textarea id="net_excluded_isps" class="isp-textarea" placeholder="例如：&#10;SoftEther&#10;Softbank&#10;AS36599"></textarea>
+            <div style="font-size: 12px; color: var(--text-secondary); margin-top: 6px; line-height: 1.4;">
+              不区分大小写，匹配节点的运营主体、AS 名称或 ASN。命中的节点不会参与自动切换，也无法手动连接。
             </div>
           </div>
           
@@ -3876,10 +4181,50 @@ function updateCountryFilter() {
   }
 }
 
+function getExcludedIsps() {
+  return Array.isArray(state && state.excluded_isps) ? state.excluded_isps : [];
+}
+
+function parseExcludedIspList(raw) {
+  const source = Array.isArray(raw) ? raw : String(raw || "").split(/[\r\n;；]+/);
+  const result = [];
+  const seen = new Set();
+  for (const item of source) {
+    const parts = String(item || "").split(/[\r\n;；]+/);
+    for (const part of parts) {
+      const text = part.trim();
+      if (!text) continue;
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(text);
+    }
+  }
+  return result;
+}
+
+function getMatchedExcludedIsp(node, rules) {
+  const list = Array.isArray(rules) ? rules : getExcludedIsps();
+  if (!node || !list.length) return null;
+  const fields = [node.owner, node.as_name, node.asn]
+    .map(v => String(v || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (!fields.length) return null;
+  for (const rule of list) {
+    const needle = String(rule || "").trim().toLowerCase();
+    if (!needle) continue;
+    if (fields.some(f => f.includes(needle))) {
+      return rule;
+    }
+  }
+  return null;
+}
+
 function getFilteredNodes() {
   const selectedCountry = $("country_filter").value;
   const selectedIpType = $("ip_type_filter").value;
   const selectedStatus = $("status_filter").value;
+  const excludedIsps = getExcludedIsps();
   return nodes.filter(n => {
     if (!n) return false;
     if (selectedCountry && translateCountry(n.country) !== selectedCountry) {
@@ -3904,6 +4249,9 @@ function getFilteredNodes() {
     }
     const favoriteIds = Array.isArray(state.favorite_node_ids) ? state.favorite_node_ids : [];
     if (showFavoritesOnly && !favoriteIds.includes(n.id)) {
+      return false;
+    }
+    if (!showExcludedIspNodes && excludedIsps.length && !n.active && getMatchedExcludedIsp(n, excludedIsps)) {
       return false;
     }
     return true;
@@ -4065,6 +4413,7 @@ function render(){
   }
 
   updateFavPanelUI();
+  updateIspExcludePanelUI();
 
   // Pagination calculation
   const totalPages = Math.ceil(shown.length / pageSize) || 1;
@@ -4098,21 +4447,29 @@ function render(){
       // Connect button is disabled if probe status is "unavailable" and not already active, or if we are already connecting
       // Connect button is disabled if probe status is "unavailable" and not already active, or if we are already connecting
       const isUnavailable = n.probe_status === "unavailable";
-      const connectBtn = isCurrentlyActive 
+      const matchedExcludedIsp = getMatchedExcludedIsp(n);
+      const isExcludedIsp = !!matchedExcludedIsp;
+      const connectDisabled = isUnavailable || isTesting || state.is_connecting || isExcludedIsp;
+      const connectTitle = isExcludedIsp ? ` title="已排除 ISP: ${esc(matchedExcludedIsp)}"` : "";
+      const connectBtn = isCurrentlyActive
         ? `<button class="connect-btn" disabled style="background: var(--success-gradient); color: white; cursor: default; opacity: 1;">已连接</button>`
-        : `<button class="connect-btn" ${(isUnavailable || isTesting || state.is_connecting) ? 'disabled style="opacity:0.3; cursor:not-allowed;"' : ''} onclick="connectNode('${esc(n.id)}')">切换</button>`;
-      
+        : `<button class="connect-btn"${connectTitle} ${connectDisabled ? 'disabled style="opacity:0.3; cursor:not-allowed;"' : ''} onclick="connectNode('${esc(n.id)}')">${isExcludedIsp ? '已排除' : '切换'}</button>`;
+
       const favoriteIds = Array.isArray(state.favorite_node_ids) ? state.favorite_node_ids : [];
       const isFav = favoriteIds.includes(n.id);
-      const favBtn = isFav 
+      const favBtn = isFav
         ? `<button class="test-btn" style="color: var(--warning); border-color: rgba(245, 158, 11, 0.4); padding: 0 8px; height: 30px;" onclick="toggleFavorite('${esc(n.id)}', event)">★ 已收藏</button>`
         : `<button class="test-btn" style="color: var(--text-secondary); border-color: var(--border-color); padding: 0 8px; height: 30px;" onclick="toggleFavorite('${esc(n.id)}', event)">☆ 收藏</button>`;
+      const ispLabel = n.owner || n.as_name || "-";
+      const ispExcludedBadge = isExcludedIsp
+        ? `<span class="isp-excluded-tag" title="命中排除规则: ${esc(matchedExcludedIsp)}">已排除</span>`
+        : "";
 
       return `<tr ${rowClass}>
         <td><span class="badge ${badgeClass}">${badgeText}</span></td>
         <td class="mono" style="white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis;" title="${esc(n.ip||n.remote_host)}:${n.remote_port||""}">${esc(n.ip||n.remote_host)}:${n.remote_port||""}</td>
         <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${esc(displayLocation)}">${esc(displayLocation)}</td>
-        <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${esc(n.owner||n.as_name||"-")}">${esc(n.owner||n.as_name||"-")}</td>
+        <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${esc(ispLabel)}${isExcludedIsp ? ' (已排除: ' + esc(matchedExcludedIsp) + ')' : ''}">${esc(ispLabel)}${ispExcludedBadge}</td>
         <td style="white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis;" title="${esc(translateIpType(n.ip_type))}">${esc(translateIpType(n.ip_type))}</td>
         <td>
           <div class="table-actions">
@@ -4426,11 +4783,193 @@ document.addEventListener("click", () => {
 });
 
 let showFavoritesOnly = false;
+let showIspExcludePanel = false;
+let showExcludedIspNodes = false;
 
 function toggleFavoritesView() {
   showFavoritesOnly = !showFavoritesOnly;
   currentPage = 1;
   render();
+}
+
+function toggleIspExcludePanel() {
+  showIspExcludePanel = !showIspExcludePanel;
+  updateIspExcludePanelUI();
+}
+
+function toggleShowExcludedIspNodes(checked) {
+  showExcludedIspNodes = !!checked;
+  currentPage = 1;
+  render();
+}
+
+function getCommonIspPicks() {
+  const counts = new Map();
+  for (const n of nodes) {
+    if (!n) continue;
+    const label = String(n.owner || n.as_name || "").trim();
+    if (!label) continue;
+    const key = label.toLowerCase();
+    const prev = counts.get(key);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      counts.set(key, { label, count: 1 });
+    }
+  }
+  return Array.from(counts.values())
+    .sort((a, b) => (b.count - a.count) || a.label.localeCompare(b.label))
+    .slice(0, 18);
+}
+
+function updateIspExcludePanelUI() {
+  const excluded = getExcludedIsps();
+  const btn = $("btn_isp_exclude");
+  const btnLabel = $("btn_isp_exclude_label");
+  if (btnLabel) {
+    btnLabel.textContent = excluded.length ? `排除 ISP (${excluded.length})` : "排除 ISP";
+  }
+  if (btn) {
+    btn.classList.toggle("active", showIspExcludePanel);
+    btn.classList.toggle("toolbar-btn-active-danger", excluded.length > 0);
+  }
+
+  const panel = $("isp_exclude_panel");
+  if (!panel) return;
+  panel.style.display = showIspExcludePanel ? "block" : "none";
+  if (!showIspExcludePanel) return;
+
+  const chk = $("chk_show_excluded_isps");
+  if (chk) chk.checked = showExcludedIspNodes;
+
+  const clearBtn = $("btn_clear_excluded_isps");
+  if (clearBtn) clearBtn.style.display = excluded.length ? "inline-flex" : "none";
+
+  const tagsEl = $("isp_excluded_tags");
+  if (tagsEl) {
+    if (!excluded.length) {
+      tagsEl.innerHTML = '<span style="font-size: 12px; color: var(--text-secondary);">当前未设置 ISP 排除规则</span>';
+    } else {
+      tagsEl.innerHTML = excluded.map(rule => (
+        `<span class="isp-chip" title="${esc(rule)}">` +
+          `<span class="isp-chip-text">${esc(rule)}</span>` +
+          `<button type="button" class="isp-chip-remove" data-remove-isp="${esc(rule)}" aria-label="移除 ${esc(rule)}">×</button>` +
+        `</span>`
+      )).join("");
+    }
+  }
+
+  const picksEl = $("isp_quick_picks");
+  if (picksEl) {
+    const picks = getCommonIspPicks();
+    if (!picks.length) {
+      picksEl.innerHTML = '<span style="font-size: 12px; color: var(--text-secondary);">暂无可统计的 ISP 信息（等待节点检测补全）</span>';
+    } else {
+      const excludedLower = new Set(excluded.map(item => item.toLowerCase()));
+      picksEl.innerHTML = picks.map(item => {
+        const isExactExcluded = excludedLower.has(item.label.toLowerCase());
+        const matchedRule = isExactExcluded ? item.label : getMatchedExcludedIsp({ owner: item.label }, excluded);
+        const isExcluded = !!matchedRule;
+        const prefix = isExcluded ? "✓ 已排除 " : "+ ";
+        const title = isExcluded
+          ? (isExactExcluded ? `点击取消排除 ${item.label}` : `已被规则「${matchedRule}」匹配，点击添加精确规则`)
+          : `点击排除 ${item.label}`;
+        return `<button type="button" class="isp-quick-chip${isExcluded ? ' excluded' : ''}" data-quick-isp="${esc(item.label)}" title="${esc(title)}">${prefix}${esc(item.label)} (${item.count})</button>`;
+      }).join("");
+    }
+  }
+}
+
+async function saveExcludedIsps(nextList) {
+  const normalized = parseExcludedIspList(nextList);
+  const prevList = getExcludedIsps().slice();
+  if (!state) state = {};
+  state.excluded_isps = normalized;
+  currentPage = 1;
+  render();
+
+  try {
+    const res = await fetch("./api/update_routing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ excluded_isps: normalized })
+    });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      if (Array.isArray(data.excluded_isps)) {
+        state.excluded_isps = data.excluded_isps;
+      }
+      render();
+      load();
+    } else {
+      state.excluded_isps = prevList;
+      render();
+      alert("更新 ISP 排除规则失败: " + (data.error || "未知错误"));
+    }
+  } catch (err) {
+    state.excluded_isps = prevList;
+    render();
+    alert("连接服务器失败，请稍后重试");
+  }
+}
+
+function addExcludedIspFromInput() {
+  const input = $("isp_exclude_input");
+  if (!input) return;
+  const additions = parseExcludedIspList(input.value);
+  if (!additions.length) return;
+  const merged = parseExcludedIspList(getExcludedIsps().concat(additions));
+  input.value = "";
+  saveExcludedIsps(merged);
+}
+
+function removeExcludedIspValue(ispName) {
+  const target = String(ispName || "").trim().toLowerCase();
+  if (!target) return;
+  const next = getExcludedIsps().filter(item => item.toLowerCase() !== target);
+  saveExcludedIsps(next);
+}
+
+function toggleExcludedIspValue(ispName) {
+  const cleaned = String(ispName || "").trim();
+  if (!cleaned) return;
+  const current = getExcludedIsps();
+  const exists = current.some(item => item.toLowerCase() === cleaned.toLowerCase());
+  if (exists) {
+    removeExcludedIspValue(cleaned);
+  } else {
+    saveExcludedIsps(current.concat([cleaned]));
+  }
+}
+
+function clearAllExcludedIsps() {
+  if (!getExcludedIsps().length) return;
+  saveExcludedIsps([]);
+}
+
+const ispExcludePanelEl = $("isp_exclude_panel");
+if (ispExcludePanelEl) {
+  ispExcludePanelEl.addEventListener("click", (e) => {
+    const removeBtn = e.target.closest("[data-remove-isp]");
+    if (removeBtn) {
+      removeExcludedIspValue(removeBtn.getAttribute("data-remove-isp"));
+      return;
+    }
+    const quickBtn = e.target.closest("[data-quick-isp]");
+    if (quickBtn) {
+      toggleExcludedIspValue(quickBtn.getAttribute("data-quick-isp"));
+    }
+  });
+}
+
+const ispExcludeInputEl = $("isp_exclude_input");
+if (ispExcludeInputEl) {
+  ispExcludeInputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addExcludedIspFromInput();
+    }
+  });
 }
 
 function updateFavPanelUI() {
@@ -4750,6 +5289,10 @@ function openNetworkModal() {
     
     selectOptionCard('routing_mode', mode);
     selectOptionCard('routing_ip_type', ipType);
+    const excludedEl = $("net_excluded_isps");
+    if (excludedEl) {
+      excludedEl.value = getExcludedIsps().join("\n");
+    }
   }
   
   toggleUpstreamFields();
@@ -4776,6 +5319,7 @@ async function saveNetwork(e) {
   const routingMode = $("net_routing_mode").value;
   const forceCountry = $("net_force_country").value;
   const routingIpType = $("net_routing_ip_type").value;
+  const excludedIsps = parseExcludedIspList(($("net_excluded_isps") && $("net_excluded_isps").value) || "");
   const upstreamStatus = (state && state.upstream_proxy) || {};
   let upstreamPayload = null;
 
@@ -4855,6 +5399,7 @@ async function saveNetwork(e) {
         routing_mode: routingMode,
         force_country: forceCountry,
         routing_ip_type: routingIpType,
+        excluded_isps: excludedIsps,
         upstream_proxy: upstreamPayload
       })
     });
@@ -5728,6 +6273,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "无效的IP出站类型过滤"}, HTTPStatus.BAD_REQUEST)
                     return
 
+                has_excluded_isps = "excluded_isps" in payload
+                normalized_excluded_isps: list[str] = []
+                if has_excluded_isps:
+                    try:
+                        normalized_excluded_isps = normalize_excluded_isps(payload.get("excluded_isps"), strict=True)
+                    except ValueError as exc:
+                        self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+
                 upstream_changed = False
                 if upstream_payload is not None:
                     if not isinstance(upstream_payload, dict):
@@ -5798,6 +6352,8 @@ class Handler(BaseHTTPRequestHandler):
                 ui_cfg["routing_mode"] = routing_mode
                 ui_cfg["force_country"] = force_country
                 ui_cfg["routing_ip_type"] = routing_ip_type
+                if has_excluded_isps:
+                    ui_cfg["excluded_isps"] = normalized_excluded_isps
                 if routing_mode == "favorites":
                     ui_cfg["fav_fail_fallback"] = False
                 if routing_mode == "fixed_ip":
@@ -5844,6 +6400,7 @@ class Handler(BaseHTTPRequestHandler):
                         "message": message,
                         "upstream_proxy": vpn_utils.get_upstream_proxy_status(),
                         "tun_interface": get_vpn_interface(ui_cfg),
+                        "excluded_isps": normalize_excluded_isps(ui_cfg.get("excluded_isps")),
                     })
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -5852,34 +6409,50 @@ class Handler(BaseHTTPRequestHandler):
         elif effective_path == "/api/update_routing":
             try:
                 payload = self.read_json_body()
-                routing_mode = str(payload.get("routing_mode") or "auto").strip()
-                force_country = str(payload.get("force_country") or "").strip()
-                routing_ip_type = str(payload.get("routing_ip_type") or "all").strip()
-                fav_fail_fallback = False
-                
-                if routing_mode not in ("auto", "fixed_ip", "fixed_region", "favorites"):
-                    self.send_json({"ok": False, "error": "无效的路由配置模式"}, HTTPStatus.BAD_REQUEST)
-                    return
-                if routing_mode == "fixed_region" and not force_country:
-                    self.send_json({"ok": False, "error": "启用固定地区前，请先选择一个要锁定的国家"}, HTTPStatus.BAD_REQUEST)
-                    return
-                if routing_ip_type not in ("all", "residential", "hosting"):
-                    self.send_json({"ok": False, "error": "无效的IP出站类型过滤"}, HTTPStatus.BAD_REQUEST)
-                    return
-                
                 ui_cfg = load_ui_config()
-                fixed_node_id = current_fixed_node_id(ui_cfg) if routing_mode == "fixed_ip" else ""
-                if routing_mode == "fixed_ip" and not fixed_node_id:
-                    self.send_json({"ok": False, "error": "启用固定 IP 前，请先连接一个要锁定的节点"}, HTTPStatus.BAD_REQUEST)
-                    return
+                has_excluded_isps = "excluded_isps" in payload
+                normalized_excluded_isps: list[str] = []
+                if has_excluded_isps:
+                    try:
+                        normalized_excluded_isps = normalize_excluded_isps(payload.get("excluded_isps"), strict=True)
+                    except ValueError as exc:
+                        self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
 
-                ui_cfg["routing_mode"] = routing_mode
-                ui_cfg["force_country"] = force_country
-                ui_cfg["routing_ip_type"] = routing_ip_type
-                ui_cfg["fav_fail_fallback"] = fav_fail_fallback
-                if routing_mode == "fixed_ip":
-                    ui_cfg["fixed_node_id"] = fixed_node_id
-                ui_cfg.pop("enable_force_country", None)
+                updating_routing_fields = any(
+                    key in payload for key in ("routing_mode", "force_country", "routing_ip_type")
+                )
+                if updating_routing_fields or not has_excluded_isps:
+                    routing_mode = str(payload.get("routing_mode") or "auto").strip()
+                    force_country = str(payload.get("force_country") or "").strip()
+                    routing_ip_type = str(payload.get("routing_ip_type") or "all").strip()
+                    fav_fail_fallback = False
+
+                    if routing_mode not in ("auto", "fixed_ip", "fixed_region", "favorites"):
+                        self.send_json({"ok": False, "error": "无效的路由配置模式"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if routing_mode == "fixed_region" and not force_country:
+                        self.send_json({"ok": False, "error": "启用固定地区前，请先选择一个要锁定的国家"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if routing_ip_type not in ("all", "residential", "hosting"):
+                        self.send_json({"ok": False, "error": "无效的IP出站类型过滤"}, HTTPStatus.BAD_REQUEST)
+                        return
+
+                    fixed_node_id = current_fixed_node_id(ui_cfg) if routing_mode == "fixed_ip" else ""
+                    if routing_mode == "fixed_ip" and not fixed_node_id:
+                        self.send_json({"ok": False, "error": "启用固定 IP 前，请先连接一个要锁定的节点"}, HTTPStatus.BAD_REQUEST)
+                        return
+
+                    ui_cfg["routing_mode"] = routing_mode
+                    ui_cfg["force_country"] = force_country
+                    ui_cfg["routing_ip_type"] = routing_ip_type
+                    ui_cfg["fav_fail_fallback"] = fav_fail_fallback
+                    if routing_mode == "fixed_ip":
+                        ui_cfg["fixed_node_id"] = fixed_node_id
+                    ui_cfg.pop("enable_force_country", None)
+
+                if has_excluded_isps:
+                    ui_cfg["excluded_isps"] = normalized_excluded_isps
                 
                 auth_file = DATA_DIR / "ui_auth.json"
                 with lock:
@@ -5888,7 +6461,11 @@ class Handler(BaseHTTPRequestHandler):
 
                 policy_message = enforce_active_node_allowed_by_routing(ui_cfg, "出站路由配置已更新")
                 
-                self.send_json({"ok": True, "message": policy_message or "出站路由配置更新成功，已即时生效！"})
+                self.send_json({
+                    "ok": True,
+                    "message": policy_message or "出站路由配置更新成功，已即时生效！",
+                    "excluded_isps": normalize_excluded_isps(ui_cfg.get("excluded_isps")),
+                })
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
